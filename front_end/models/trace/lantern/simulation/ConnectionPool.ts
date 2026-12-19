@@ -20,15 +20,23 @@ export class ConnectionPool {
   connectionsByOrigin: Map<string, TCPConnection[]>;
   connectionsByRequest: Map<Lantern.NetworkRequest, TCPConnection>;
   _connectionsInUse: Set<TCPConnection>;
+  /** Number of requests currently using each connection. Only multiplexed connections can exceed 1. */
+  activeStreamsByConnection: Map<TCPConnection, number>;
+  /** Maximum concurrent streams on a multiplexed connection. 1 means legacy serialized behavior. */
+  maximumStreamsPerMultiplexedConnection: number;
   connectionReusedByRequestId: Map<string, boolean>;
 
   constructor(records: Lantern.NetworkRequest[], options: Required<Lantern.Simulation.Options>) {
     this.options = options;
+    const streamLimit = options.multiplexedStreamsPerConnection;
+    this.maximumStreamsPerMultiplexedConnection =
+        Number.isFinite(streamLimit) ? Math.max(Math.floor(streamLimit), 1) : 1;
 
     this.records = records;
     this.connectionsByOrigin = new Map();
     this.connectionsByRequest = new Map();
     this._connectionsInUse = new Set();
+    this.activeStreamsByConnection = new Map();
     this.connectionReusedByRequestId = Core.NetworkAnalyzer.estimateIfConnectionWasReused(records, {
       forceCoarseEstimates: true,
     });
@@ -65,6 +73,9 @@ export class ConnectionPool {
             isTLS,
             isMultiplexed,
         );
+        if (isMultiplexed && this.maximumStreamsPerMultiplexedConnection > 1) {
+          connection.setConcurrentStreams(true);
+        }
 
         connections.push(connection);
       }
@@ -89,8 +100,10 @@ export class ConnectionPool {
     for (let i = 0; i < connections.length; i++) {
       const connection = connections[i];
 
-      // Connections that are in use are never available.
-      if (this._connectionsInUse.has(connection)) {
+      // Connections are exclusive to one request, except multiplexed connections in concurrent-stream mode, which
+      // accept new streams until they reach the per-connection limit.
+      const capacity = connection.concurrentStreams ? this.maximumStreamsPerMultiplexedConnection : 1;
+      if ((this.activeStreamsByConnection.get(connection) ?? 0) >= capacity) {
         continue;
       }
 
@@ -123,8 +136,15 @@ export class ConnectionPool {
     }
 
     this._connectionsInUse.add(connectionToUse);
+    const streamsBefore = this.activeStreamsByConnection.get(connectionToUse) ?? 0;
+    this.activeStreamsByConnection.set(connectionToUse, streamsBefore + 1);
     this.connectionsByRequest.set(request, connectionToUse);
     return connectionToUse;
+  }
+
+  /** Number of requests currently using the connection. */
+  activeStreams(connection: TCPConnection): number {
+    return this.activeStreamsByConnection.get(connection) ?? 0;
   }
 
   /**
@@ -144,7 +164,13 @@ export class ConnectionPool {
     const connection = this.connectionsByRequest.get(request);
     this.connectionsByRequest.delete(request);
     if (connection) {
-      this._connectionsInUse.delete(connection);
+      const remainingStreams = (this.activeStreamsByConnection.get(connection) ?? 1) - 1;
+      if (remainingStreams > 0) {
+        this.activeStreamsByConnection.set(connection, remainingStreams);
+      } else {
+        this.activeStreamsByConnection.delete(connection);
+        this._connectionsInUse.delete(connection);
+      }
     }
   }
 }

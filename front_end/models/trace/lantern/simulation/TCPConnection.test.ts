@@ -93,6 +93,81 @@ describe('TCPConnection', () => {
     });
   });
 
+  describe('.computeHandshakeDuration', () => {
+    it('includes DNS, the TCP round trip, and the TLS round trip when applicable', () => {
+      assert.strictEqual(new TCPConnection(100, Infinity, 0, true, true).computeHandshakeDuration(50), 250);
+      assert.strictEqual(new TCPConnection(100, Infinity, 0, false, true).computeHandshakeDuration(50), 150);
+      assert.strictEqual(new TCPConnection(100, Infinity, 0, true, true).computeHandshakeDuration(), 200);
+    });
+
+    it('plus one request round trip equals the cold time to first byte', () => {
+      const connection = new TCPConnection(100, Infinity, 0, true, true);
+      const dnsResolutionTime = 50;
+      const {connectionTiming} = connection.simulateDownloadUntil(0, {dnsResolutionTime});
+      assert.strictEqual(
+          connection.computeHandshakeDuration(dnsResolutionTime) + connection.rtt, connectionTiming.timeToFirstByte);
+    });
+  });
+
+  describe('concurrent streams', () => {
+    function concurrentConnection(serverLatency = 0): TCPConnection {
+      const connection = new TCPConnection(100, Infinity, serverLatency, true, true);
+      connection.setConcurrentStreams(true);
+      return connection;
+    }
+
+    it('is only enabled for multiplexed connections', () => {
+      const connection = new TCPConnection(100, Infinity, 0, true, false);
+      connection.setConcurrentStreams(true);
+      assert.isFalse(connection.concurrentStreams);
+      assert.isTrue(concurrentConnection().concurrentStreams);
+    });
+
+    it('charges a warm request its round trip and server response time', () => {
+      const connection = concurrentConnection(50);
+      connection.setWarmed(true);
+      // Legacy (serialized) warm H2 connections report no time to first byte at all.
+      assert.strictEqual(connection.simulateDownloadUntil(7300).timeElapsed, 150);
+    });
+
+    it('does not use or report H2 overflow bytes', () => {
+      const connection = concurrentConnection();
+      connection.setWarmed(true);
+      connection.setH2OverflowBytesDownloaded(50000);
+      assert.strictEqual(connection.h2OverflowBytesDownloaded, 0);
+      const result = connection.simulateDownloadUntil(30000);
+      assert.strictEqual(result.timeElapsed, 200);
+      assert.strictEqual(result.extraBytesDownloaded, 0);
+    });
+
+    it('lets a stream wait for a connection that is still being established', () => {
+      const connection = concurrentConnection();
+      const result = connection.simulateDownloadUntil(7300, {warmed: true, connectionReadyDelay: 200});
+      // 200 ms until the connection is ready, then one request round trip (100 ms).
+      assert.strictEqual(result.timeElapsed, 300);
+      assert.deepEqual(result.connectionTiming, {timeToFirstByte: 300});
+    });
+
+    it('lets each stream start from its own congestion window', () => {
+      const connection = concurrentConnection();
+      connection.setWarmed(true);
+      assert.strictEqual(connection.simulateDownloadUntil(50000).timeElapsed, 300);
+
+      const grown = connection.simulateDownloadUntil(50000, {congestionWindow: 40});
+      assert.strictEqual(grown.timeElapsed, 100);
+      assert.strictEqual(grown.congestionWindow, 40);
+      assert.strictEqual(connection.congestionWindow, 10, 'the connection\'s own window should be untouched');
+    });
+
+    it('ignores per-stream overrides on legacy (non-concurrent) connections', () => {
+      const connection = new TCPConnection(100, Infinity, 0, true, true);
+      connection.setWarmed(true);
+      const baseline = connection.simulateDownloadUntil(7300).timeElapsed;
+      const overrides = {warmed: false, connectionReadyDelay: 500, congestionWindow: 40};
+      assert.strictEqual(connection.simulateDownloadUntil(7300, overrides).timeElapsed, baseline);
+    });
+  });
+
   describe('.simulateDownloadUntil', () => {
     describe('when maximumTime is not set', () => {
       it('should provide the correct values small payload non-SSL', () => {
