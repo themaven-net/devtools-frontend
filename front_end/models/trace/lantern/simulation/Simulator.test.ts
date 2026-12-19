@@ -500,6 +500,88 @@ describe('DependencyGraph/Simulator', () => {
       const result = simulator.simulate(nodeA);
       assert.strictEqual(result.nodeTimings.get(nodeB)?.duration, 150);
     });
+
+    describe('with concurrent multiplexed streams', () => {
+      const h2Defaults = {protocol: 'h2', connectionId: 1};
+
+      it('should run requests on a warm connection in parallel, each paying its own latency', () => {
+        const nodeA = new NetworkNode(request({startTime: 0, endTime: 1, ...h2Defaults}));
+        const nodeB = new NetworkNode(request({startTime: 1, endTime: 2, ...h2Defaults}));
+        const nodeC = new NetworkNode(request({startTime: 1, endTime: 2, ...h2Defaults}));
+        nodeA.addDependent(nodeB);
+        nodeA.addDependent(nodeC);
+
+        const simulator =
+            new Simulator({serverResponseTimeByOrigin, observedThroughput, multiplexedStreamsPerConnection: 10});
+        const result = simulator.simulate(nodeA);
+
+        // A pays the cold handshake: 150ms DNS + 3 RTT-halves of connection + 500ms server + 75ms back = 950ms.
+        assertNodeTiming(result, nodeA, {startTime: 0, endTime: 950});
+        // B and C share the now-warm connection at the same time. Each pays one request round trip (150ms) plus
+        // the 500ms server response time, in parallel. (The legacy model serialized them and dropped the latency.)
+        assertNodeTiming(result, nodeB, {startTime: 950, endTime: 1600});
+        assertNodeTiming(result, nodeC, {startTime: 950, endTime: 1600});
+        assert.strictEqual(result.timeInMs, 1600);
+      });
+
+      it('should let streams that start together share one handshake', () => {
+        const rootNode = new CPUNode(cpuTask({duration: 1}));
+        const nodeA = new NetworkNode(request({startTime: 0, endTime: 1, ...h2Defaults}));
+        const nodeB = new NetworkNode(request({startTime: 0, endTime: 1, ...h2Defaults}));
+        rootNode.addDependent(nodeA);
+        rootNode.addDependent(nodeB);
+
+        const simulator =
+            new Simulator({serverResponseTimeByOrigin, observedThroughput, multiplexedStreamsPerConnection: 10});
+        const result = simulator.simulate(rootNode);
+
+        const timingA = result.nodeTimings.get(nodeA);
+        const timingB = result.nodeTimings.get(nodeB);
+        assert.isOk(timingA);
+        assert.isOk(timingB);
+        assert.strictEqual(timingA.startTime, timingB.startTime);
+        // A pays the full cold path. B waits out the same 300ms handshake, then pays a request round trip and
+        // the server response time: 300 + 75 + 500 + 75 = 950ms, so it finishes together with A.
+        assert.strictEqual(timingA.duration, 950);
+        assert.strictEqual(timingB.duration, 950);
+      });
+
+      it('should not exceed the per-connection stream limit', () => {
+        const nodeA = new NetworkNode(request({startTime: 0, endTime: 1, ...h2Defaults}));
+        const others = [1, 2, 3, 4].map(() => new NetworkNode(request({startTime: 1, endTime: 2, ...h2Defaults})));
+        for (const node of others) {
+          nodeA.addDependent(node);
+        }
+
+        const simulator =
+            new Simulator({serverResponseTimeByOrigin, observedThroughput, multiplexedStreamsPerConnection: 2});
+        const result = simulator.simulate(nodeA);
+
+        // Two streams at a time: the first pair runs 950-1600, the second pair waits for a free stream slot.
+        assertNodeTiming(result, others[0], {startTime: 950, endTime: 1600});
+        assertNodeTiming(result, others[1], {startTime: 950, endTime: 1600});
+        assertNodeTiming(result, others[2], {startTime: 1600, endTime: 2250});
+        assertNodeTiming(result, others[3], {startTime: 1600, endTime: 2250});
+        assert.strictEqual(result.timeInMs, 2250);
+      });
+
+      it('should leave non-multiplexed requests alone', () => {
+        const build = () => {
+          const nodeA = new NetworkNode(request({startTime: 0, endTime: 1}));
+          const nodeB = new NetworkNode(request({startTime: 2, endTime: 3}));
+          const nodeC = new NetworkNode(request({startTime: 2, endTime: 5}));
+          nodeA.addDependent(nodeB);
+          nodeA.addDependent(nodeC);
+          return nodeA;
+        };
+
+        const legacy = new Simulator({serverResponseTimeByOrigin, observedThroughput}).simulate(build());
+        const concurrent =
+            new Simulator({serverResponseTimeByOrigin, observedThroughput, multiplexedStreamsPerConnection: 10})
+                .simulate(build());
+        assert.strictEqual(concurrent.timeInMs, legacy.timeInMs);
+      });
+    });
   });
 
   describe('.simulateTimespan', () => {

@@ -25,6 +25,29 @@ const DEFAULT_MAXIMUM_CONCURRENT_REQUESTS = 10;
 const DEFAULT_LAYOUT_TASK_MULTIPLIER = 0.5;
 // if a task takes more than 10 seconds it's usually a sign it isn't actually CPU bound and we're overestimating
 const DEFAULT_MAXIMUM_CPU_TASK_DURATION = 10000;
+// 1 keeps requests on a multiplexed (H2/H3) connection strictly serialized, the historical behavior.
+const DEFAULT_MULTIPLEXED_STREAMS_PER_CONNECTION = 1;
+
+/** Per-request state for requests running on a connection in concurrent-stream mode. */
+interface StreamState {
+  /** Whether the connection was already established (or being established by an earlier stream) at start. */
+  warmed: boolean;
+  /** Milliseconds after this stream's start until its connection can carry it. */
+  connectionReadyDelay: number;
+  /** This stream's own congestion window, in segments. Streams grow their own window independently. */
+  congestionWindow: number;
+}
+
+/**
+ * EXPERIMENTAL. Lets the concurrent-stream model be switched on for Lighthouse runs without changing Lighthouse:
+ * set LANTERN_MULTIPLEXED_STREAMS to an integer >= 2 in the Node environment. Not read by the constructor, only by
+ * `Simulator.createSimulator`. Remove (or replace with a real setting) before upstreaming.
+ */
+function experimentalMultiplexedStreamsFromEnvironment(): number|undefined {
+  const env = (globalThis as unknown as {process?: {env?: Record<string, string|undefined>}}).process?.env;
+  const value = Number(env?.['LANTERN_MULTIPLEXED_STREAMS']);
+  return Number.isFinite(value) && value >= 1 ? Math.floor(value) : undefined;
+}
 
 const NodeState = {
   NotReadyToStart: 0,
@@ -52,6 +75,11 @@ class Simulator<T = Lantern.AnyNetworkObject> {
       serverResponseTimeByOrigin: networkAnalysis.serverResponseTimeByOrigin,
       observedThroughput: networkAnalysis.throughput,
     };
+
+    const experimentalStreams = experimentalMultiplexedStreamsFromEnvironment();
+    if (experimentalStreams !== undefined) {
+      options.multiplexedStreamsPerConnection = experimentalStreams;
+    }
 
     // If we have precomputed lantern data, overwrite our observed estimates and use precomputed instead
     // for increased stability.
@@ -104,6 +132,10 @@ class Simulator<T = Lantern.AnyNetworkObject> {
   nodes: Record<number, Set<Graph.Node>>;
   dns: DNSCache;
   connectionPool: ConnectionPool;
+  /** Concurrent-stream mode only: per-request connection state, reset on every `.simulate` call. */
+  streamStates: Map<Graph.NetworkNode, StreamState>;
+  /** Concurrent-stream mode only: simulated time at which each connection finishes its handshake. */
+  connectionReadyAt: Map<TCPConnection, number>;
 
   constructor(options?: Lantern.Simulation.Options) {
     this.options = Object.assign(
@@ -111,6 +143,7 @@ class Simulator<T = Lantern.AnyNetworkObject> {
           rtt: defaultThrottling.rttMs,
           throughput: defaultThrottling.throughputKbps * 1024,
           maximumConcurrentRequests: DEFAULT_MAXIMUM_CONCURRENT_REQUESTS,
+          multiplexedStreamsPerConnection: DEFAULT_MULTIPLEXED_STREAMS_PER_CONNECTION,
           cpuSlowdownMultiplier: defaultThrottling.cpuSlowdownMultiplier,
           layoutTaskMultiplier: DEFAULT_LAYOUT_TASK_MULTIPLIER,
           additionalRttByOrigin: new Map(),
@@ -136,6 +169,8 @@ class Simulator<T = Lantern.AnyNetworkObject> {
     this.numberInProgressByType = new Map<string, number>();
     this.nodes = {};
     this.dns = new DNSCache({rtt: this._rtt});
+    this.streamStates = new Map();
+    this.connectionReadyAt = new Map();
     // @ts-expect-error
     this.connectionPool = null;
 
@@ -168,6 +203,8 @@ class Simulator<T = Lantern.AnyNetworkObject> {
   initializeAuxiliaryData(): void {
     this.nodeTimings = new SimulatorTimingMap();
     this.numberInProgressByType = new Map();
+    this.streamStates = new Map();
+    this.connectionReadyAt = new Map();
 
     this.nodes = {};
     this.cachedNodeListByStartPosition = [];
@@ -265,9 +302,47 @@ class Simulator<T = Lantern.AnyNetworkObject> {
       if (this.nodeTimings.getQueued(node).queuedTime === totalElapsedTime) {
         connection.setH2OverflowBytesDownloaded(0);
       }
+      this.initializeStream(node, connection, totalElapsedTime);
     }
 
     this.markNodeAsInProgress(node, totalElapsedTime);
+  }
+
+  /**
+   * Concurrent-stream mode only. Decides how a request that was just assigned a (possibly shared) multiplexed
+   * connection should be timed:
+   *  - The first stream on a cold connection pays the whole handshake itself (the normal cold path). We note when
+   *    that handshake will be finished.
+   *  - Later streams share that connection. They never pay a second handshake. If the connection is still being
+   *    established they wait for it, then pay only their own request round trip and server response time.
+   * Each stream also starts from the connection's current congestion window and grows its own copy.
+   */
+  initializeStream(node: Graph.NetworkNode, connection: TCPConnection, startTime: number): void {
+    if (!connection.concurrentStreams) {
+      return;
+    }
+
+    let warmed = connection.warmed;
+    let connectionReadyDelay = 0;
+    if (!warmed) {
+      const readyAt = this.connectionReadyAt.get(connection);
+      if (readyAt === undefined) {
+        const dnsResolutionTime = this.dns.getTimeUntilResolution(node.request, {requestedAt: startTime});
+        this.connectionReadyAt.set(connection, startTime + connection.computeHandshakeDuration(dnsResolutionTime));
+      } else {
+        warmed = true;
+        connectionReadyDelay = Math.max(readyAt - startTime, 0);
+      }
+    }
+
+    this.streamStates.set(node, {warmed, connectionReadyDelay, congestionWindow: connection.congestionWindow});
+  }
+
+  /** Per-stream overrides for `TCPConnection.simulateDownloadUntil`. Empty unless in concurrent-stream mode. */
+  streamDownloadOptions(node: Graph.NetworkNode):
+      {warmed?: boolean, connectionReadyDelay?: number, congestionWindow?: number} {
+    const state = this.streamStates.get(node);
+    return state ? {...state} : {};
   }
 
   /**
@@ -336,7 +411,12 @@ class Simulator<T = Lantern.AnyNetworkObject> {
       const timeAlreadyElapsed = timingData.timeElapsed;
       const calculation = connection.simulateDownloadUntil(
           request.transferSize - timingData.bytesDownloaded,
-          {timeAlreadyElapsed, dnsResolutionTime, maximumTimeToElapse: Infinity},
+          {
+            timeAlreadyElapsed,
+            dnsResolutionTime,
+            maximumTimeToElapse: Infinity,
+            ...this.streamDownloadOptions(networkNode),
+          },
       );
 
       timeElapsed = calculation.timeElapsed;
@@ -397,10 +477,22 @@ class Simulator<T = Lantern.AnyNetworkObject> {
           dnsResolutionTime,
           timeAlreadyElapsed: timingData.timeElapsed,
           maximumTimeToElapse: timePeriodLength - timingData.timeElapsedOvershoot,
+          ...this.streamDownloadOptions(node),
         },
     );
 
-    connection.setCongestionWindow(calculation.congestionWindow);
+    const streamState = this.streamStates.get(node);
+    if (streamState) {
+      // Concurrent streams each grow their own window while in flight. The connection only keeps the largest
+      // window any stream reached, and only once that stream is done, so parallel streams (and temporarily low
+      // bandwidth shares) can neither overwrite each other's progress nor permanently shrink the connection.
+      streamState.congestionWindow = calculation.congestionWindow;
+      if (isFinished) {
+        connection.setCongestionWindow(Math.max(connection.congestionWindow, calculation.congestionWindow));
+      }
+    } else {
+      connection.setCongestionWindow(calculation.congestionWindow);
+    }
     connection.setH2OverflowBytesDownloaded(calculation.extraBytesDownloaded);
 
     if (isFinished) {

@@ -211,6 +211,14 @@ export namespace Simulation {
     throughput?: number;
     observedThroughput: number;
     maximumConcurrentRequests?: number;
+    /**
+     * Maximum number of concurrent request streams on one multiplexed (HTTP/2, HTTP/3) connection.
+     * The default of 1 keeps the legacy behavior: requests on a multiplexed connection are serialized
+     * (with H2 "overflow" byte credits and zero TTFB on warm connections to compensate).
+     * Values above 1 enable the concurrent-stream model: streams share the connection, each pays its own
+     * request round trip and server response time, and bandwidth is divided by the number in flight.
+     */
+    multiplexedStreamsPerConnection?: number;
     cpuSlowdownMultiplier?: number;
     layoutTaskMultiplier?: number;
     additionalRttByOrigin?: Map<string, number>;

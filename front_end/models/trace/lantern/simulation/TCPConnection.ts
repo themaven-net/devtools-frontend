@@ -8,6 +8,22 @@ interface DownloadOptions {
   dnsResolutionTime?: number;
   timeAlreadyElapsed?: number;
   maximumTimeToElapse?: number;
+  /**
+   * Concurrent-stream mode only. Overrides the connection's own warmed state for this request. A request that
+   * shares a connection another stream is already establishing (or has established) does not pay the handshake.
+   */
+  warmed?: boolean;
+  /**
+   * Concurrent-stream mode only. Milliseconds from the start of this request until the connection (being
+   * established by an earlier stream) can carry it. Added to the time to first byte.
+   */
+  connectionReadyDelay?: number;
+  /**
+   * Concurrent-stream mode only. Congestion window (in segments) this stream starts from. Defaults to the
+   * connection's own window. Each stream grows its own window so that streams do not overwrite each other's
+   * state while they are simulated in parallel.
+   */
+  congestionWindow?: number;
 }
 
 interface DownloadResults {
@@ -26,6 +42,13 @@ class TCPConnection {
   warmed: boolean;
   ssl: boolean;
   multiplexed: boolean;
+  /**
+   * True when more than one request stream may share this (multiplexed) connection at once. See
+   * `Options.multiplexedStreamsPerConnection`. When set, the legacy H2 compensations for serialized requests
+   * (zero time-to-first-byte on warm connections, overflow byte credits) are disabled, because concurrent
+   * streams each pay their own request latency and share bandwidth explicitly.
+   */
+  concurrentStreams: boolean;
   rtt: number;
   throughput: number;
   serverLatency: number;
@@ -36,6 +59,7 @@ class TCPConnection {
     this.warmed = false;
     this.ssl = ssl;
     this.multiplexed = multiplexed;
+    this.concurrentStreams = false;
     this.rtt = rtt;
     this.throughput = throughput;
     this.serverLatency = serverLatency;
@@ -70,6 +94,20 @@ class TCPConnection {
     this.warmed = warmed;
   }
 
+  /** Only meaningful for multiplexed connections; ignored otherwise. */
+  setConcurrentStreams(concurrentStreams: boolean): void {
+    this.concurrentStreams = this.multiplexed && concurrentStreams;
+  }
+
+  /**
+   * Time from the start of a request on a cold connection until the connection can carry that request:
+   * DNS, the TCP handshake round trip, and the TLS round trip when applicable. This is the handshake part of
+   * the cold-path time to first byte in `simulateDownloadUntil` (everything before the request itself).
+   */
+  computeHandshakeDuration(dnsResolutionTime = 0): number {
+    return dnsResolutionTime + this.rtt + (this.ssl ? this.rtt : 0);
+  }
+
   isMultiplexed(): boolean {
     return this.multiplexed;
   }
@@ -83,7 +121,9 @@ class TCPConnection {
    * applies to multiplexed (H2/H3) connections.
    */
   setH2OverflowBytesDownloaded(bytes: number): void {
-    if (!this.multiplexed) {
+    // Overflow credits compensate for requests being serialized on a multiplexed connection. With concurrent
+    // streams there is nothing to compensate for, so the credit is never recorded.
+    if (!this.multiplexed || this.concurrentStreams) {
       return;
     }
     this.h2OverflowBytesDownloaded = bytes;
@@ -103,6 +143,14 @@ class TCPConnection {
   simulateDownloadUntil(bytesToDownload: number, options?: DownloadOptions): DownloadResults {
     const {timeAlreadyElapsed = 0, maximumTimeToElapse = Infinity, dnsResolutionTime = 0} = options || {};
 
+    // The per-request overrides only apply in concurrent-stream mode. Otherwise the connection's own state is
+    // the single source of truth, exactly as before.
+    const concurrent = this.concurrentStreams;
+    const warmed = concurrent && options?.warmed !== undefined ? options.warmed : this.warmed;
+    const connectionReadyDelay = concurrent ? options?.connectionReadyDelay ?? 0 : 0;
+    const startingCongestionWindow =
+        concurrent && options?.congestionWindow !== undefined ? options.congestionWindow : this._congestionWindow;
+
     if (this.multiplexed) {
       bytesToDownload -= this.h2OverflowBytesDownloaded;
     }
@@ -111,7 +159,7 @@ class TCPConnection {
     const maximumCongestionWindow = this.computeMaximumCongestionWindowInSegments();
 
     let handshakeAndRequest = oneWayLatency;
-    if (!this.warmed) {
+    if (!warmed) {
       handshakeAndRequest =
           // DNS lookup
           dnsResolutionTime +
@@ -126,15 +174,18 @@ class TCPConnection {
     }
 
     let roundTrips = Math.ceil(handshakeAndRequest / twoWayLatency);
-    let timeToFirstByte = handshakeAndRequest + this.serverLatency + oneWayLatency;
-    if (this.warmed && this.multiplexed) {
+    let timeToFirstByte = connectionReadyDelay + handshakeAndRequest + this.serverLatency + oneWayLatency;
+    // Legacy H2 modeling: requests are serialized, so a warm connection is assumed to have had the next request
+    // in flight already. Concurrent streams do not get this discount: each one pays its own request round trip
+    // and server response time (in parallel with the others).
+    if (warmed && this.multiplexed && !concurrent) {
       timeToFirstByte = 0;
     }
 
     const timeElapsedForTTFB = Math.max(timeToFirstByte - timeAlreadyElapsed, 0);
     const maximumDownloadTimeToElapse = maximumTimeToElapse - timeElapsedForTTFB;
 
-    let congestionWindow = Math.min(this._congestionWindow, maximumCongestionWindow);
+    let congestionWindow = Math.min(startingCongestionWindow, maximumCongestionWindow);
     let totalBytesDownloaded = 0;
     if (timeElapsedForTTFB > 0) {
       totalBytesDownloaded = congestionWindow * TCP_SEGMENT_SIZE;
@@ -155,11 +206,12 @@ class TCPConnection {
     }
 
     const timeElapsed = timeElapsedForTTFB + downloadTimeElapsed;
-    const extraBytesDownloaded = this.multiplexed ? Math.max(totalBytesDownloaded - bytesToDownload, 0) : 0;
+    const extraBytesDownloaded =
+        this.multiplexed && !concurrent ? Math.max(totalBytesDownloaded - bytesToDownload, 0) : 0;
     const bytesDownloaded = Math.max(Math.min(totalBytesDownloaded, bytesToDownload), 0);
 
     let connectionTiming: ConnectionTiming;
-    if (!this.warmed) {
+    if (!warmed) {
       connectionTiming = {
         dnsResolutionTime,
         connectionTime: handshakeAndRequest - dnsResolutionTime,

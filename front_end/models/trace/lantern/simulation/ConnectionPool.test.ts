@@ -34,12 +34,14 @@ describe('ConnectionPool', () => {
     throughput?: number,
     additionalRttByOrigin?: Map<string, number>,
     serverResponseTimeByOrigin?: Map<string, number>,
+    multiplexedStreamsPerConnection?: number,
   }): Required<Lantern.Types.Simulation.Options> {
     const defaults: Required<Lantern.Types.Simulation.Options> = {
       rtt: 150,
       throughput: 1024,
       additionalRttByOrigin: new Map(),
       serverResponseTimeByOrigin: new Map(),
+      multiplexedStreamsPerConnection: 1,
       // These options are not used by ConnectionPool, but are required in the types.
       cpuSlowdownMultiplier: 1,
       layoutTaskMultiplier: 1,
@@ -186,6 +188,56 @@ describe('ConnectionPool', () => {
       assert.strictEqual(pool.acquire(recordA), connectionWarmest);
       assert.strictEqual(pool.acquire(recordB), connectionWarmer);
       assert.strictEqual(pool.acquire(recordC), connectionWarm);
+    });
+  });
+
+  describe('multiplexed streams', () => {
+    it('serializes requests on a multiplexed connection by default', () => {
+      const requestA = request({protocol: 'h2'});
+      const requestB = request({protocol: 'h2'});
+      const pool = new ConnectionPool([requestA, requestB], simulationOptions({rtt, throughput}));
+
+      assert.isOk(pool.acquire(requestA), 'first request should get the connection');
+      assert.isNotOk(pool.acquire(requestB), 'second request should wait for the connection');
+      const connection = pool.connectionsByOrigin.get('http://example.com')?.[0];
+      assert.isFalse(connection?.concurrentStreams);
+    });
+
+    it('lets requests share a multiplexed connection up to the stream limit', () => {
+      const records = [request({protocol: 'h2'}), request({protocol: 'h2'}), request({protocol: 'h2'})];
+      const pool =
+          new ConnectionPool(records, simulationOptions({rtt, throughput, multiplexedStreamsPerConnection: 2}));
+      const connection = pool.connectionsByOrigin.get('http://example.com')?.[0];
+      assert.isTrue(connection?.concurrentStreams);
+
+      const first = pool.acquire(records[0]);
+      const second = pool.acquire(records[1]);
+      assert.isOk(first);
+      assert.strictEqual(second, first, 'second stream should share the connection');
+      assert.isNotOk(pool.acquire(records[2]), 'third stream exceeds the stream limit');
+      assert.lengthOf(pool.connectionsInUse(), 1);
+      assert.strictEqual(pool.activeStreams(first), 2);
+
+      pool.release(records[0]);
+      assert.lengthOf(pool.connectionsInUse(), 1, 'connection still has an active stream');
+      assert.strictEqual(pool.activeStreams(first), 1);
+      assert.strictEqual(pool.acquire(records[2]), first, 'a freed stream slot should be reusable');
+
+      pool.release(records[1]);
+      pool.release(records[2]);
+      assert.lengthOf(pool.connectionsInUse(), 0);
+      assert.strictEqual(pool.activeStreams(first), 0);
+    });
+
+    it('does not share non-multiplexed connections', () => {
+      const records = new Array(6).fill(undefined, 0, 6).map(() => request());
+      const pool =
+          new ConnectionPool(records, simulationOptions({rtt, throughput, multiplexedStreamsPerConnection: 4}));
+      const connections = records.map(record => pool.acquire(record));
+      assert.isOk(connections[5], 'sixth request should get the sixth connection');
+      assert.strictEqual(new Set(connections).size, 6, 'each request should get its own connection');
+      assert.isNotOk(pool.acquire(request()), 'a seventh request should wait: HTTP/1.1 connections are exclusive');
+      assert.isFalse(pool.connectionsByOrigin.get('http://example.com')?.[0].concurrentStreams);
     });
   });
 
